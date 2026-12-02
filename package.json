@@ -2,7 +2,7 @@
   "name": "workspace-pr-review",
   "displayName": "Make Your PR Humanoid",
   "description": "在 Qoder 或 VS Code 中评阅 Git 分支、记录行意见并导出评阅任务。",
-  "version": "0.7.6",
+  "version": "0.7.7",
   "publisher": "workspace-tools",
   "repository": {
     "type": "git",
@@ -96,7 +96,7 @@
       },
       {
         "command": "workspacePrReview.refresh",
-        "title": "刷新比较",
+        "title": "刷新 Diff",
         "category": "评阅",
         "icon": "$(refresh)"
       },
@@ -121,6 +121,12 @@
         "title": "展开所有目录",
         "category": "评阅",
         "icon": "$(expand-all)"
+      },
+      {
+        "command": "workspacePrReview.collapseFolders",
+        "title": "折叠所有目录",
+        "category": "评阅",
+        "icon": "$(collapse-all)"
       },
       {
         "command": "workspacePrReview.showFlatFiles",
@@ -178,27 +184,36 @@
           "group": "navigation@1"
         },
         {
-          "command": "workspacePrReview.showFlatFiles",
+          "command": "workspacePrReview.collapseFolders",
           "when": "view == workspacePrReview.files && !workspacePrReview.flatFiles",
           "group": "navigation@2"
         },
         {
+          "command": "workspacePrReview.showFlatFiles",
+          "when": "view == workspacePrReview.files && !workspacePrReview.flatFiles",
+          "group": "navigation@3"
+        },
+        {
           "command": "workspacePrReview.showFileTree",
           "when": "view == workspacePrReview.files && workspacePrReview.flatFiles",
-          "group": "navigation@2"
+          "group": "navigation@3"
         },
         {
           "command": "workspacePrReview.refresh",
           "when": "view == workspacePrReview.files",
-          "group": "navigation@3"
+          "group": "navigation@4"
         },
         {
           "command": "workspacePrReview.open",
           "when": "view == workspacePrReview.files",
-          "group": "navigation@4"
+          "group": "navigation@5"
         }
       ],
       "commandPalette": [
+        {
+          "command": "workspacePrReview.collapseFolders",
+          "when": "false"
+        },
         {
           "command": "workspacePrReview.revealOpinion",
           "when": "false"
@@ -292,17 +307,17 @@
       "editor/title/context": [
         {
           "command": "workspacePrReview.copyFileName",
-          "when": "resourceScheme == workspace-pr-review",
+          "when": "resourceScheme == workspace-pr-review || resourceScheme == file && activeEditor == workbench.editors.textDiffEditor",
           "group": "6_reviewPath@1"
         },
         {
           "command": "workspacePrReview.copyFileAbsolute",
-          "when": "resourceScheme == workspace-pr-review",
+          "when": "resourceScheme == workspace-pr-review || resourceScheme == file && activeEditor == workbench.editors.textDiffEditor",
           "group": "6_reviewPath@2"
         },
         {
           "command": "workspacePrReview.copyFileRelative",
-          "when": "resourceScheme == workspace-pr-review",
+          "when": "resourceScheme == workspace-pr-review || resourceScheme == file && activeEditor == workbench.editors.textDiffEditor",
           "group": "6_reviewPath@3"
         }
       ]

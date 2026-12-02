@@ -1,6 +1,7 @@
 "use strict";
 
 const vscode = require("vscode");
+const { ongoingId, reviewVersions } = require("./versions");
 const icons = { version: "history", file: "file", opinion: "comment", reply: "reply" };
 
 function preview(text) {
@@ -18,17 +19,16 @@ class AllOpinions {
 
     refresh() {
         const { data, record, reviewKey } = this.review;
-        const history = data?.versions || [];
-        this.roots = history.toReversed().map((version, index) =>
-            this.versionNode(reviewKey, version, version === record, index === 0));
+        this.roots = reviewVersions(data).map(version => this.versionNode(reviewKey, version, version === record));
         this.change.fire();
     }
 
-    versionNode(reviewKey, version, current, latest) {
+    versionNode(reviewKey, version, current) {
         const opinions = version.opinions || [];
+        const nodeLabel = version.number === ongoingId ? "动态" : version.range.sourceCommit.slice(0, 7);
         const root = {
             id: JSON.stringify([reviewKey, version.number]), kind: "version", label: version.number, expanded: current,
-            description: opinions.length + " 条评论" + (latest ? " · 最新" : "") + (current ? " · 当前" : ""),
+            description: nodeLabel + " · " + opinions.length + " 条评论" + (current ? " · 当前" : ""),
         };
         const byFile = new Map();
         for (const opinion of opinions) {

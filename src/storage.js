@@ -6,6 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { digest, git } = require("./git");
 const { mergePoints } = require("./clarifications");
+const { nextNumber } = require("./versions");
 
 function canonical(value) {
     const normalized = path.resolve(value);
@@ -97,7 +98,7 @@ function importLegacy(current, legacy) {
             || primary.versions.findLast(item => snapshotKey(item.range) === identity);
         if (match) mergeVersion(match, version);
         else if (hasReviewContent(version) || receiptVersions.has(version.number)) {
-            match = { ...version, number: "v" + String(primary.versions.length + 1).padStart(4, "0") };
+            match = { ...version, number: nextNumber(primary) };
             primary.versions.push(match);
         }
         if (match) byNumber.set(version.number, match.number);

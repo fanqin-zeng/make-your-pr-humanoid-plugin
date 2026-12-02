@@ -98,7 +98,7 @@ test("retries a stale write and keeps both IDEs' updates", async t => {
     }
 });
 
-test("shares working-tree refreshes without advancing the version until a commit changes", async t => {
+test("shares a dynamic diff and keeps one fixed review per source commit", async t => {
     const { root: workspace, open } = setup(t);
     const root = path.join(workspace, "workspace-with-a-long-folder-name", "review-repository");
     fs.mkdirSync(root, { recursive: true });
@@ -127,6 +127,7 @@ test("shares working-tree refreshes without advancing the version until a commit
             side: "new", start: 2, end: 2, digest: snapshot.files[0].digest, text: "review note", replies: [] });
         version.opinions.push({ ...version.opinions[0], id: "second", start: 3, end: 3, excerpt: "reviewed line",
             replies: [{ requestId: "job", revision: "r1", text: "reply" }] });
+        await versions.syncFixed(root, target, source, data);
         return { data };
     });
     const initial = code.read(key).data.versions[0];
@@ -135,6 +136,8 @@ test("shares working-tree refreshes without advancing the version until a commit
     fs.appendFileSync(file, "local edit\n");
     const working = await refresh(code);
     assert.deepEqual(working.data.versions.map(item => item.number), ["v0001"]);
+    assert.equal(working.result.version.number, "on-going");
+    assert.equal(working.data.versions[0].range.head, initial.range.head);
     assert.equal(working.result.version.opinions[0].digest, working.result.snapshot.files[0].digest);
     assert.equal(working.result.snapshot.working, true);
     assert.notEqual(working.result.snapshot.head, initial.range.head);
@@ -146,16 +149,25 @@ test("shares working-tree refreshes without advancing the version until a commit
     assert.deepEqual(staged.data.versions.map(item => item.number), ["v0001"]);
     assert.notEqual(staged.result.version.opinions[1].digest, staged.result.snapshot.files[0].digest);
     assert.equal(staged.result.version.opinions[1].excerpt, "reviewed line");
+    const draft = await code.change(key, async data => {
+        data.ongoing.opinions.push({ ...data.ongoing.opinions[0], id: "draft", start: 4, end: 4, excerpt: "local edit",
+            text: "draft note" });
+        await versions.syncFixed(root, target, source, data);
+        return { data };
+    });
+    assert.equal(draft.data.versions[0].opinions.find(note => note.id === "draft").excerpt, "local edit");
+    assert.equal(draft.data.versions[0].opinions.find(note => note.id === "second").digest, initial.opinions[1].digest);
 
     await git(root, ["commit", "-m", "commit the reviewed working tree"]);
     const committed = await refresh(code);
     const history = qoder.read(key).data.versions;
     assert.deepEqual(history.map(item => item.number), ["v0001", "v0002"]);
     assert.equal(history[0].opinions[1].replies[0].text, "reply");
-    assert.equal(history[1].range.head, history[0].range.head);
+    assert.equal(history[1].range.head, staged.result.snapshot.head);
+    assert.equal(history[0].range.head, initial.range.head);
     assert.notEqual(history[1].range.sourceCommit, history[0].range.sourceCommit);
     assert.equal(committed.result.snapshot.working, false);
-    assert.deepEqual(history[1].opinions.map(note => note.id), ["qoder"]);
+    assert.deepEqual(history[1].opinions.map(note => note.id), ["qoder", "draft"]);
     const { base, head } = history[1].range;
     for (const commit of [base, head]) {
         const pin = await git(root, ["rev-parse", "refs/workspace-pr-review/objects/" + commit]);
@@ -164,8 +176,28 @@ test("shares working-tree refreshes without advancing the version until a commit
     const targetOnly = (await git(root, ["commit-tree", base + "^{tree}", "-p", base, "-m", "advance target"])).trim();
     await git(root, ["update-ref", target, targetOnly]);
     const advanced = await refresh(qoder);
-    assert.deepEqual(advanced.data.versions.map(item => item.number), ["v0001", "v0002", "v0003"]);
+    assert.deepEqual(advanced.data.versions.map(item => item.number), ["v0001", "v0002"]);
+    assert.equal(advanced.data.versions[1].range.targetCommit, base);
     assert.equal(advanced.result.snapshot.base, base);
     assert.equal(advanced.result.snapshot.head, head);
     assert.equal(advanced.result.snapshot.targetCommit, targetOnly);
+
+    const legacy = { versions: [
+        structuredClone(initial),
+        { ...structuredClone(draft.data.ongoing), number: "v0002" },
+        { ...structuredClone(history[1]), number: "v0003" },
+    ], receipts: { job: { version: "v0002" } } };
+    await versions.refresh(root, target, source, legacy);
+    assert.deepEqual(legacy.versions.map(item => item.number), ["v0001", "v0003"]);
+    assert.equal(legacy.versions[0].range.working, false);
+    assert.equal(legacy.versions[0].opinions.find(note => note.id === "draft").excerpt, "local edit");
+    assert.equal(legacy.receipts.job.version, "v0001");
+
+    await git(root, ["switch", "--detach", initial.range.sourceCommit]);
+    await git(root, ["update-ref", source, initial.range.sourceCommit]);
+    await git(root, ["switch", "feature"]);
+    const revisited = await refresh(code);
+    assert.deepEqual(revisited.data.versions.map(item => item.number), ["v0001", "v0002"]);
+    assert.equal(revisited.result.snapshot.sourceCommit, initial.range.sourceCommit);
+    assert.ok(revisited.result.version.opinions.some(note => note.id === "second"));
 });
