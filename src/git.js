@@ -214,6 +214,35 @@ async function resolve(repository, ref, kind = "commit") {
     return (await git(repository, ["rev-parse", "--verify", "--end-of-options", ref + "^{" + kind + "}"])).trim();
 }
 
+async function changeStamp(repository, target, source, knownPaths = []) {
+    const [resolved, status] = await Promise.all([
+        git(repository, ["rev-parse", "--git-path", "index", "--revs-only", "--end-of-options", target, source, "HEAD"]),
+        git(repository, ["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=no"]),
+    ]);
+    const [indexPath, targetHead, sourceHead, head] = resolved.trim().split(/\r?\n/);
+    const entries = status.split("\0").filter(Boolean);
+    const branch = entries[0]?.startsWith("## ") ? entries.shift().slice(3).split("...")[0] : "";
+    const paths = new Set(knownPaths);
+    for (let i = 0; i < entries.length; i++) {
+        paths.add(entries[i].slice(3));
+        if (/^[RC]|^.[RC]/.test(entries[i])) paths.add(entries[++i]);
+    }
+    const files = [path.resolve(repository, indexPath), ...[...paths].sort().map(name => path.join(repository, name))];
+    const metadata = await Promise.all(files.map(async filename => {
+        try {
+            const stat = await fs.lstat(filename, { bigint: true });
+            return [filename, String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)];
+        } catch (error) {
+            if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+            return [filename, null];
+        }
+    }));
+    return {
+        fingerprint: digest(JSON.stringify([targetHead, sourceHead, head, status, metadata])),
+        sourceActive: source === "refs/heads/" + branch && sourceHead === head,
+    };
+}
+
 async function comparison(repository, target, source, range) {
     const { base, head } = range;
     const args = ["diff", "--find-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short"];
@@ -247,5 +276,5 @@ async function blob(snapshot, file, side) {
     return git(snapshot.repository, ["show", "--no-ext-diff", "--no-textconv", commit + ":" + name]);
 }
 
-module.exports = { git, repositories, branches, updateUpstream, compare, resolve, comparison, renamedPaths, blob, digest,
+module.exports = { git, repositories, branches, updateUpstream, compare, resolve, changeStamp, comparison, renamedPaths, blob, digest,
     originTargets, upstreamTargets };

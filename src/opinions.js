@@ -2,6 +2,7 @@
 
 const vscode = require("vscode");
 const { ongoingId, reviewVersions } = require("./versions");
+const { canDeleteOpinion, isAgentReply } = require("./comments");
 const icons = { version: "history", file: "file", opinion: "comment", reply: "reply" };
 
 function preview(text) {
@@ -45,14 +46,19 @@ class AllOpinions {
             const key = root.id + ":opinion:" + opinion.id;
             const command = { command: "workspacePrReview.revealOpinion", title: "在评阅详情查看",
                 arguments: [reviewKey, version.number, opinion.id] };
+            const location = opinion.invalid ? "[原位置已失效]"
+                : (opinion.side === "old" ? "旧版 " : "新版 ") + lines + " 行";
             const node = {
                 id: key, kind: "opinion", label: preview(opinion.text), tooltip: opinion.text, command, parent,
-                description: (opinion.side === "old" ? "旧版 " : "新版 ") + lines + " 行"
-                    + (stale ? " · 历史位置" : "") + (replies.length ? " · " + replies.length + " 条回复" : ""),
+                opinionId: opinion.id, revision: opinion.revision, versionNumber: version.number, reviewKey,
+                deletable: canDeleteOpinion(this.review.data, opinion.id),
+                description: location + (stale && !opinion.invalid ? " · 历史位置" : "")
+                    + (replies.length ? " · " + replies.length + " 条回复" : ""),
             };
             node.children = replies.map((reply, index) => ({
                 id: key + ":" + index, kind: "reply", label: preview(reply.text), tooltip: reply.text, command, parent: node,
-                description: reply.revision === opinion.revision ? "Agent" : "Agent · 编辑前",
+                description: isAgentReply(reply)
+                    ? reply.revision === opinion.revision ? "Agent" : "Agent · 编辑前" : "我",
             }));
             parent.children.push(node);
         }
@@ -73,6 +79,7 @@ class AllOpinions {
         item.description = node.description;
         item.command = node.command;
         item.tooltip = node.tooltip || node.label;
+        if (node.kind === "opinion") item.contextValue = node.deletable ? "reviewOpinionDeletable" : "reviewOpinion";
         return item;
     }
 

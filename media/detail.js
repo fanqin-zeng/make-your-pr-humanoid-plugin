@@ -32,21 +32,22 @@ function rangeButton(fileId, range) {
 
 function showDraft() {
     const selection = state.selection;
-    get("selection").textContent = selection ? lineLabel(selection.side, selection.start, selection.end) : "";
+    get("selection").textContent = selection ? lineLabel(selection.side, selection.start, selection.end) : "请在新版选择行范围";
     get("send").textContent = editingId ? "保存意见" : "添加意见";
     get("discard").hidden = !editingId;
-    get("send").disabled = submitting || !note.value.trim() || !(selection || editingId);
+    get("send").disabled = submitting || !note.value.trim() || !(editingId || state.file && selection);
 }
 
 function thread(opinion, current) {
     const card = element("article", undefined, "thread");
     const header = element("div", undefined, "actions");
-    if (current && !opinion.stale) header.append(rangeButton(state.file.id, opinion));
+    if (opinion.invalid) header.append(element("span", "[原位置已失效]", "meta"));
+    else if (current && !opinion.stale) header.append(rangeButton(state.file.id, opinion));
     else header.append(element("span", (current ? "" : opinion.path + " · ") +
         lineLabel(opinion.side, opinion.start, opinion.end), "meta"));
-    if (opinion.stale) header.append(element("span", "历史快照", "meta"));
+    if (opinion.stale && !opinion.invalid) header.append(element("span", "历史快照", "meta"));
     if (opinion.pending && !opinion.stale) header.append(element("span", state.updating ? "等待本轮回复" : "待 Agent 回复", "meta"));
-    if (!state.historical) {
+    {
         const edit = element("button", "编辑", "link");
         edit.type = "button";
         edit.onclick = () => {
@@ -57,8 +58,16 @@ function thread(opinion, current) {
         };
         header.append(edit);
     }
+    if (opinion.deletable) {
+        const remove = element("button", "删除", "link");
+        remove.type = "button";
+        const comparison = state.comparison;
+        remove.onclick = () => host.postMessage({ type: "deleteOpinion", comparison,
+            opinionId: opinion.id, revision: opinion.revision });
+        header.append(remove);
+    }
     card.append(header, element("p", opinion.text));
-    if (opinion.stale && opinion.excerpt) {
+    if ((opinion.stale || opinion.invalid) && opinion.excerpt) {
         const excerpt = element("details");
         const content = element("p");
         content.append(element("code", opinion.excerpt));
@@ -68,7 +77,8 @@ function thread(opinion, current) {
     for (const reply of opinion.replies) {
         const response = element("div", undefined, "reply");
         const time = new Date(reply.at).toLocaleString();
-        response.append(element("strong", "Agent · " + time + (reply.revision === opinion.revision ? "" : " · 编辑前")),
+        const author = reply.author === "user" ? "我" : "Agent";
+        response.append(element("strong", author + " · " + time + (reply.revision === opinion.revision ? "" : " · 编辑前")),
             element("p", reply.text));
         card.append(response);
     }
@@ -84,6 +94,12 @@ function renderList(id, items, render, ...dependencies) {
 }
 
 window.addEventListener("message", event => {
+    if (event.data.type === "deleted" && editingId === event.data.opinionId) {
+        editingId = undefined;
+        note.value = "";
+        showDraft();
+        return;
+    }
     if (event.data.type === "submitted") {
         submitting = false;
         editingId = undefined;
@@ -109,7 +125,7 @@ window.addEventListener("message", event => {
     summary.textContent = state.summary.length ? state.summary.join(" ")
         : !state.file ? "从左侧选择文件。"
             : !state.maxSentences ? "无文本行变更。" : "导出修改澄清需求后生成摘要。";
-    get("form").hidden = state.historical;
+    get("form").hidden = !state.file;
     get("clarifications-empty").hidden = Boolean(state.points.length);
     get("clarifications-empty").textContent = state.file
         ? "可在左侧导出修改澄清需求。"

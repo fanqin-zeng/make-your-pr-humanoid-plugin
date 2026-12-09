@@ -62,6 +62,13 @@ async function run() {
         assert.equal(activeDiff().original.scheme, "workspace-pr-review");
         assert.equal((await review.document(activeDiff().original)).trim(), "base\nkeep");
         events.push("Current checked-out on-going uses an editable working file on the right");
+        let refreshed = 0;
+        const selectComparison = review.select.bind(review);
+        review.select = async (...args) => { refreshed++; return selectComparison(...args); };
+        const repeatedOpen = performance.now();
+        for (let i = 0; i < 3; i++) await command("openFile", file.id);
+        assert.equal(refreshed, 0);
+        events.push("Unchanged tree opens reused the comparison, average " + Math.round((performance.now() - repeatedOpen) / 3) + " ms");
 
         const document = await vscode.workspace.openTextDocument(activeDiff().modified);
         const edit = new vscode.WorkspaceEdit();
@@ -69,15 +76,15 @@ async function run() {
         assert.equal(await vscode.workspace.applyEdit(edit), true);
         assert.equal(document.isDirty, true);
         const token = review.snapshot.token;
-        const revision = review.sharedRevision;
-        await assert.rejects(review.addOpinion({ fileId: file.id, side: "new", start: 1, end: 1 }, "new line"), /刷新 Diff/);
+        await review.addOpinion({ fileId: file.id, side: "new", start: 1, end: 1 }, "new line");
+        assert.equal(review.record.opinions.at(-1).excerpt, "typed");
         assert.equal(await document.save(), true);
         await delay(1700);
         assert.equal(review.snapshot.token, token);
-        assert.equal(review.sharedRevision, revision);
+        assert.equal(review.record.opinions[0].live, false);
         assert.equal(review.data.versions.length, 1);
         assert.match(await fs.readFile(filename, "utf8"), /^typed\n/);
-        events.push("Editing and saving keep the comparison, review revision and fixed version count unchanged");
+        events.push("Editing and saving keep the comparison and fixed version count unchanged");
 
         await vscode.commands.executeCommand("workspacePrReview.files.focus");
         let roots = review.files.getChildren();
@@ -140,6 +147,8 @@ async function run() {
         await until(() => vscode.window.activeTextEditor?.document.uri.scheme === "workspace-pr-review", "left diff focus");
         assert.equal(vscode.window.activeTextEditor.document.uri.scheme, "workspace-pr-review");
         assert.equal(vscode.window.activeTextEditor.selection.start.line, 0);
+        assert.equal(review.selection, null);
+        await assert.rejects(review.addOpinion({ fileId: file.id, side: "old", start: 1, end: 1 }, "Old-side opinion"), /新版/);
         await review.copyPath(vscode.Uri.file(filename), "relative");
         assert.equal(await vscode.env.clipboard.readText(), "src/live.txt");
         events.push("File-tree click refreshes, opinions sync to the fixed version, both line links navigate and working-file paths copy");

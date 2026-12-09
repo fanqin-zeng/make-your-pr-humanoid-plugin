@@ -9,6 +9,8 @@ const git = require("./git");
 const handoff = require("./handoff");
 const changes = require("./changes");
 const versions = require("./versions");
+const anchors = require("./anchors");
+const comments = require("./comments");
 const { uncoveredFiles, mergePoints, summaryLimit, summarySentences, pendingSummaries } = require("./clarifications");
 const { AllOpinions } = require("./opinions");
 const { ReviewStorage, comparisonKey, importLegacy, reviewDatabase, snapshotKey } = require("./storage");
@@ -142,6 +144,8 @@ class Review {
         this.snapshots = new Map();
         this.pending = 0;
         this.storages = new Map();
+        this.pendingDocuments = new Map();
+        this.documentBlobs = new Map();
         this.sharedTimer = setInterval(() => { void this.guard(() => this.refreshShared()); }, 1500);
         this.exports = new handoff.ResultWatcher(context.workspaceState,
             (job, result) => this.receiveResult(job, result),
@@ -192,7 +196,7 @@ class Review {
         if (!this.detail) return;
         const file = this.currentFile;
         const clarification = file && this.record?.clarifications[file.id];
-        const points = clarification?.digest === file?.digest ? clarification?.points || [] : [];
+        const points = clarification?.digest === file?.digest ? (clarification?.points || []).filter(point => point.side === "new") : [];
         const storedSummary = file && this.record?.summaries?.[file.id];
         const maxSentences = file ? summaryLimit(file) : 0;
         const summary = storedSummary && storedSummary.digest === file.digest
@@ -205,10 +209,12 @@ class Review {
             points, summary, maxSentences,
             opinions: file ? this.opinions(file).map(opinion => ({
                 ...opinion, stale: opinion.digest !== file.digest,
-                pending: opinion.replies.at(-1)?.revision !== opinion.revision,
+                pending: comments.lastAgentReply(opinion)?.revision !== opinion.revision,
+                deletable: comments.canDeleteOpinion(this.data, opinion.id),
             })) : [],
             archived: this.snapshot ? this.record.opinions.filter(opinion => !this.fileFor(opinion)).map(opinion => ({
-                ...opinion, stale: true, pending: opinion.replies.at(-1)?.revision !== opinion.revision,
+                ...opinion, stale: true, pending: comments.lastAgentReply(opinion)?.revision !== opinion.revision,
+                deletable: comments.canDeleteOpinion(this.data, opinion.id),
             })) : [],
             updating: Object.values(this.exports.pending).some(job => job.storeKey === this.storeKey),
         } });
@@ -258,6 +264,7 @@ class Review {
 
     async select(repository, target, source, { preserveFocus = false, targetExplicit, reopenDiff = true } = {}) {
         if (this.exporting || this.receiving || this.updatingUpstream || !this.scanning.includes(repository)) return;
+        await this.flushDocumentEdits();
         const request = ++this.pending;
         const previousFile = this.repository === repository ? this.currentFile?.path : null;
         const previousToken = this.snapshot?.token;
@@ -299,12 +306,14 @@ class Review {
             const legacy = this.legacy(repository, selected.target, selected.source, storeKey);
             const state = await storage.change(reviewKey, async stored => {
                 const data = importLegacy(stored, legacy);
+                const stamp = await git.changeStamp(repository, selected.target, selected.source, data.workingPaths);
                 const result = await versions.refresh(repository, selected.target, selected.source, data);
-                return { data, result };
+                return { data, result: { ...result, stamp } };
             });
             const directory = await this.requestDirectory();
             if (request !== this.pending) return;
-            const { version, snapshot } = state.result;
+            const { version, snapshot, stamp } = state.result;
+            this.changeStamp = { reviewKey, ...stamp };
             this.storeKey = storeKey;
             this.reviewKey = reviewKey;
             this.activeStorage = storage;
@@ -384,13 +393,11 @@ class Review {
             && active.input.original.authority === previousToken;
         if (preserveFocus && !wasReviewDiff) return;
         if (this.currentFile) await this.openFile(this.currentFile.id, preserveFocus);
-        if (wasReviewDiff && active !== active.group.activeTab && active.group.tabs.includes(active)) {
-            await vscode.window.tabGroups.close(active);
-        }
     }
 
     async selectVersion(number, { refreshOngoing = true } = {}) {
         if (this.busy || !this.snapshot) return;
+        await this.flushDocumentEdits();
         await this.refreshShared();
         if (this.busy || !this.snapshot) return;
         const version = versions.reviewVersions(this.data).find(item => item.number === number);
@@ -455,7 +462,9 @@ class Review {
         const opinion = this.record.opinions.find(item => item.id === opinionId);
         if (!opinion) return;
         const file = this.fileFor(opinion);
-        if (file?.digest === opinion.digest) {
+        if (file && opinion.invalid) {
+            await this.openFile(file.id, true);
+        } else if (file?.digest === opinion.digest) {
             await this.reveal(file.id, opinion.side, opinion.start, opinion.end);
         } else if (file) {
             await this.openFile(file.id, true);
@@ -505,11 +514,14 @@ class Review {
         return working || this.uri(file, side, snapshot);
     }
 
-    async prepareWorkingFile(file, snapshot) {
+    async prepareWorkingFile(file, snapshot, checkedOut) {
         snapshot.workingFiles?.delete(file.id);
         if (snapshot.number !== versions.ongoingId || file.status[0] === "D") return;
-        const active = (await git.git(snapshot.repository, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "")).trim();
-        if (active !== snapshot.source || await git.resolve(snapshot.repository, active) !== snapshot.sourceCommit) return;
+        if (checkedOut === undefined) {
+            const active = (await git.git(snapshot.repository, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "")).trim();
+            checkedOut = active === snapshot.source && await git.resolve(snapshot.repository, active) === snapshot.sourceCommit;
+        }
+        if (!checkedOut) return;
         const filename = path.join(snapshot.repository, file.path);
         const stat = await fs.lstat(filename).catch(error => {
             if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
@@ -545,7 +557,7 @@ class Review {
         const location = this.locate(editor.document.uri);
         if (!location || location.snapshot !== this.snapshot || !location.present) return;
         this.currentFile = location.file;
-        this.selection = { fileId: location.file.id, side: location.side, ...selectedLines(range) };
+        this.selection = location.side === "new" ? { fileId: location.file.id, side: "new", ...selectedLines(range) } : null;
         this.notify();
     }
 
@@ -568,28 +580,40 @@ class Review {
         if (this.busy) return;
         const previous = this.snapshot?.fileMap.get(fileId);
         if (!previous) return;
-        if (this.isOngoing) await this.refreshDiff({ reopenDiff: false });
+        let stamp;
+        if (this.isOngoing) {
+            stamp = await git.changeStamp(this.repository, this.target, this.source, this.data.workingPaths);
+            if (this.changeStamp?.reviewKey !== this.reviewKey || stamp.fingerprint !== this.changeStamp.fingerprint) {
+                await this.refreshDiff({ reopenDiff: false });
+                if (this.status.kind === "error") return;
+                stamp = this.changeStamp;
+            }
+        }
         const file = this.snapshot?.files.find(file => file.path === previous.path || file.oldPath === previous.path);
-        if (file) await this.openFile(file.id);
+        if (file) await this.openFile(file.id, false, stamp?.sourceActive);
         else void vscode.window.showInformationMessage("刷新后该文件已无评阅差异。 " + previous.path);
     }
 
-    async openFile(fileId, preserveFocus = false) {
+    async openFile(fileId, preserveFocus = false, checkedOut) {
         const file = this.snapshot?.fileMap.get(fileId);
         if (!file) return;
         const snapshot = this.snapshot;
-        await this.prepareWorkingFile(file, snapshot);
+        await this.prepareWorkingFile(file, snapshot, checkedOut);
         if (this.snapshot !== snapshot) return;
+        const working = snapshot.workingFiles?.get(file.id);
+        const document = working && await vscode.workspace.openTextDocument(working);
+        if (document) await this.syncDocument(document, snapshot, file);
         this.currentFile = file;
         const side = file.status[0] === "D" ? "old" : "new";
         const first = file.rows.find(row => side === "new" ? row.new && row.text.startsWith("+") : row.old && row.text.startsWith("-"));
         const line = first?.[side] || file.rows.find(row => row[side])?.[side] || 1;
-        this.selection = { fileId: file.id, side, start: line, end: line };
-        await this.updateRecord(record => { record.read[file.id] = file.digest; });
+        this.selection = side === "new" ? { fileId: file.id, side, start: line, end: line } : null;
+        if (this.record.read[file.id] !== file.digest) await this.updateRecord(record => { record.read[file.id] = file.digest; });
         if (this.snapshot?.fileMap.get(fileId) !== file) return;
+        this.notify();
         await vscode.commands.executeCommand("vscode.diff", this.uri(file, "old"), this.diffUri(file, "new"),
             file.path + " · " + this.record.number + " / PR 基点",
-            { viewColumn: vscode.ViewColumn.One, preview: true, preserveFocus });
+            { viewColumn: vscode.ViewColumn.One, preview: !document?.isDirty, preserveFocus });
         if (!preserveFocus && !this.detail?.visible) await this.focusDetail();
     }
 
@@ -649,7 +673,8 @@ class Review {
     }
 
     async addOpinion(selection, text, editingId) {
-        if (!this.isOngoing) throw new Error("请切换到 on-going 后添加或编辑意见。");
+        await this.flushDocumentEdits();
+        if (!this.record) throw new Error("请先选择评阅版本。");
         if (typeof text !== "string" || !text.trim() || text.length > 8000) throw new Error("意见长度须为 1–8000 字符。");
         if (this.busy) throw new Error("请等评阅状态更新后再保存意见。");
         const file = this.snapshot?.fileMap.get(selection?.fileId);
@@ -661,35 +686,101 @@ class Review {
                 if (note?.revision !== previous.revision) throw new Error("此条意见已在另一窗口编辑，请重新查看。");
                 note.text = text.trim();
                 note.revision = randomUUID();
-            }, true);
+                if (!this.isOngoing) note.versionOnly = true;
+            });
         } else {
-            if (!file || !["old", "new"].includes(selection?.side)) throw new Error("请先打开 diff 并选择行范围。");
+            if (!file || selection?.side !== "new") throw new Error("请在新版中选择行范围后添加意见。");
             const { side, start, end } = selection;
             const location = this.locate(this.uri(file, side));
             if (!location?.present) throw new Error("此侧没有文件内容。");
-            const document = await vscode.workspace.openTextDocument(this.uri(file, side));
-            const working = side === "new" && this.snapshot.workingFiles?.get(file.id);
-            if (working) {
-                const live = await vscode.workspace.openTextDocument(working);
-                if (live.getText() !== document.getText()) {
-                    throw new Error("右侧内容已编辑，请先保存并点击「刷新 Diff」，再添加行意见。");
-                }
-            }
+            const document = await vscode.workspace.openTextDocument(this.diffUri(file, side));
             if (this.busy || this.snapshot !== location.snapshot) throw new Error("比较已切换，请重新选择行范围。");
             if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > document.lineCount) {
                 throw new Error("意见行范围不在文件内。");
             }
             const last = Math.min(end, start + 24) - 1;
             const excerpt = document.getText(new vscode.Range(start - 1, 0, last, document.lineAt(last).text.length)).slice(0, 3500);
+            const anchorBlob = await this.documentBlob(document);
+            if (this.snapshot !== location.snapshot) throw new Error("评阅版本已切换，请重新选择行范围。");
             const note = {
                 id: randomUUID(), revision: randomUUID(), path: file.path, fileId: file.id, side, start, end,
-                digest: file.digest, excerpt, text: text.trim(), createdAt: new Date().toISOString(), replies: [],
+                anchorBlob, versionOnly: !this.isOngoing, digest: file.digest, excerpt,
+                live: side === "new" && document.uri.scheme === "file" && document.isDirty,
+                text: text.trim(), createdAt: new Date().toISOString(), replies: [],
             };
-            await this.updateRecord(record => { record.opinions.push(note); }, true);
+            await this.updateRecord(record => { record.opinions.push(note); });
+            if (document.uri.scheme === "file") this.documentChanged(document);
         }
     }
 
-    async updateRecord(change, ongoingOnly = false) {
+    documentChanged(document) {
+        const location = this.isOngoing && this.locate(document.uri);
+        if (!location || document.uri.scheme !== "file") return;
+        this.pendingDocuments.set(document.uri.toString(), { document, ...location });
+        clearTimeout(this.documentTimer);
+        this.documentTimer = setTimeout(() => { void this.guard(() => this.flushDocumentEdits()); }, 180);
+    }
+
+    async deleteOpinion(opinionId, revision, number = this.record?.number, reviewKey = this.reviewKey) {
+        if (this.busy) throw new Error("请等评阅状态更新后再删除意见。");
+        if (!this.snapshot || reviewKey !== this.reviewKey) throw new Error("请选择该意见所属的评阅。");
+        await this.flushDocumentEdits();
+        await this.updateRecord((_, data) => {
+            const version = versions.reviewVersions(data).find(item => item.number === number);
+            const opinion = version?.opinions.find(item => item.id === opinionId);
+            if (!opinion) throw new Error("找不到要删除的评阅意见。");
+            if (revision && opinion.revision !== revision) throw new Error("此意见已更改，请重新查看后删除。");
+            comments.deleteOpinion(data, opinionId);
+        }, false, false);
+    }
+
+    async flushDocumentEdits() {
+        clearTimeout(this.documentTimer);
+        const pending = [...this.pendingDocuments.values()];
+        this.pendingDocuments.clear();
+        const sync = (this.documentSync || Promise.resolve()).then(async () => {
+            for (const { document, snapshot, file } of pending) {
+                if (this.snapshot === snapshot && this.isOngoing) await this.syncDocument(document, snapshot, file);
+            }
+        });
+        this.documentSync = sync.catch(() => {});
+        return sync;
+    }
+
+    async syncDocument(document, snapshot, file) {
+        if (!this.isOngoing || this.snapshot !== snapshot || !this.record.opinions.some(note =>
+            note.fileId === file.id && note.side === "new")) return;
+        const blob = await this.documentBlob(document);
+        if (this.snapshot !== snapshot || !this.isOngoing) return;
+        const opinions = this.record.opinions.filter(note => note.fileId === file.id && note.side === "new");
+        if (opinions.every(note => note.anchorBlob === blob && note.live === document.isDirty)) return;
+        const diffs = new Map();
+        await this.updateRecord(async record => {
+            for (const note of record.opinions) {
+                if (note.fileId !== file.id || note.side !== "new") continue;
+                if (!note.anchorBlob && note.digest !== file.digest) continue;
+                const previous = note.anchorBlob || await versions.blobId(snapshot.repository, snapshot.head, file.path);
+                if (previous && previous !== blob) {
+                    if (!diffs.has(previous)) diffs.set(previous, await anchors.blobDiff(snapshot.repository, previous, blob));
+                    Object.assign(note, anchors.moveAnchor(note, previous, blob, diffs.get(previous)));
+                }
+                note.anchorBlob = blob;
+                note.live = document.isDirty;
+            }
+        }, true, false);
+    }
+
+    async documentBlob(document) {
+        const key = document.uri.toString();
+        const cached = this.documentBlobs.get(key);
+        if (cached?.document === document && cached.version === document.version) return cached.blob;
+        const version = document.version;
+        const blob = await anchors.textBlob(this.repository, document.getText());
+        this.documentBlobs.set(key, { document, version, blob });
+        return blob;
+    }
+
+    async updateRecord(change, ongoingOnly = false, syncFixed = true) {
         const { activeStorage: storage, reviewKey, record, snapshot } = this;
         if (!storage || !record) throw new Error("请先生成分支比较。");
         const updated = await storage.change(reviewKey, async data => {
@@ -698,8 +789,8 @@ class Review {
             if (!version || ongoingOnly && version !== data.ongoing) {
                 throw new Error("评阅版本已切换，请重新打开当前评阅。");
             }
-            change(version, data);
-            if (version === data.ongoing && (!isDeepStrictEqual(version.opinions, record.opinions)
+            await change(version, data);
+            if (syncFixed && version === data.ongoing && (!isDeepStrictEqual(version.opinions, record.opinions)
                 || !isDeepStrictEqual(version.clarifications, record.clarifications))) {
                 await versions.syncFixed(snapshot.repository, snapshot.target, snapshot.source, data);
             }
@@ -749,7 +840,7 @@ class Review {
     }
 
     needsReply(opinion, edit) {
-        return opinion.replies.at(-1)?.revision !== opinion.revision || (edit && opinion.editRevision !== opinion.revision);
+        return comments.lastAgentReply(opinion)?.revision !== opinion.revision || (edit && opinion.editRevision !== opinion.revision);
     }
 
     get busy() { return Boolean(this.loading || this.exporting || this.receiving || this.updatingUpstream); }
@@ -788,6 +879,7 @@ class Review {
     }
 
     async exportRequest(input, requested, purpose = "review") {
+        await this.flushDocumentEdits();
         if (!this.isOngoing || this.busy) return;
         await this.refreshShared();
         if (!this.isOngoing || this.busy) return;
@@ -808,12 +900,13 @@ class Review {
             if (actions.edit) await changes.assertHead(repository, source, sourceCommit);
             const pushDestination = actions.push ? await changes.pushDestination(repository, source) : null;
             const pendingOpinions = clarificationOnly ? [] : this.record.opinions.filter(note =>
-                this.fileFor(note)?.digest === note.digest && this.needsReply(note, actions.edit));
+                (this.fileFor(note)?.digest === note.digest || note.invalid)
+                && this.needsReply(note, actions.edit));
             const opinions = pendingOpinions.map(note => {
-                const { id, revision, path, side, start, end, text, excerpt } = note;
+                const { id, revision, path, side, start, end, text, excerpt, invalid, anchorBlob } = note;
                 const file = this.fileFor(note);
                 return { id, revision, path, sidePath: side === "old" ? file?.oldPath || path : path,
-                    side, start, end, text, excerpt, previousReply: note.replies.at(-1)?.text };
+                    side, start, end, text, excerpt, invalid, anchorBlob, previousReply: comments.lastAgentReply(note)?.text };
             });
             const clarificationFiles = clarificationOnly
                 ? uncoveredFiles(this.snapshot.files, this.record.clarifications)
@@ -904,7 +997,7 @@ class Review {
                     for (const note of revision.opinions) {
                         const reply = replies.get(note.id);
                         if (reply?.revision !== note.revision) continue;
-                        note.replies.push({ requestId: request.requestId, revision: note.revision, text: reply.text, at });
+                        note.replies.push({ author: "agent", requestId: request.requestId, revision: note.revision, text: reply.text, at });
                         if (request.actions.edit && reply.handled) note.editRevision = note.revision;
                     }
                 }
@@ -926,10 +1019,14 @@ class Review {
                 };
                 const cachedLengths = new Map();
                 for (const point of result.clarifications) {
+                    if (point.side !== "new") throw new Error("修改澄清需要定位到新版。");
                     const file = filesByPath.get(point.path);
                     if (!file) continue;
                     const blob = await blobFor(file, point.side);
-                    if (blob !== point.blob) continue;
+                    if ((blob || "") !== point.blob) continue;
+                    if (point.start === 0) {
+                        if (point.end !== 0 || await git.blob(snapshot, file, "new")) continue;
+                    }
                     if (!cachedLengths.has(blob)) {
                         cachedLengths.set(blob, (await git.blob(snapshot, file, point.side)).split("\n").length);
                     }
@@ -957,10 +1054,10 @@ class Review {
                 if (clarificationOnly && result.status === "completed") {
                     const missing = uncoveredFiles(snapshot.files, version.clarifications);
                     if (missing.length) {
-                        const [{ side, start, end }] = missing[0].ranges;
-                        const line = start === end ? "L" + start : "L" + start + "–" + end;
+                        const [{ start, end }] = missing[0].ranges;
+                        const line = start === 0 ? "文件级说明" : start === end ? "L" + start : "L" + start + "–" + end;
                         throw new Error("还有 " + missing.length + " 个文件的变更行缺少澄清。"
-                            + missing[0].path + " " + (side === "old" ? "旧侧 " : "新侧 ") + line
+                            + missing[0].path + " 新版 " + line
                             + "。补齐后重新保存回传文件。");
                     }
                     const missingSummary = request.summaryFiles?.find(item => {
@@ -1023,7 +1120,7 @@ class Review {
                 record.clarifications[file.id] = {
                     digest: file.digest,
                     points: points.flatMap(point => {
-                        if (!["new", "old"].includes(point.side) || typeof point.reason !== "string" || !Array.isArray(point.ranges)) return [];
+                        if (point.side !== "new" || typeof point.reason !== "string" || !Array.isArray(point.ranges)) return [];
                         const ranges = point.ranges.length ? point.ranges : [{ start: 0, end: 0 }];
                         return ranges.filter(range => Number.isSafeInteger(range.start) && Number.isSafeInteger(range.end)
                             && range.start >= 0 && range.end >= range.start).map(range => ({ ...range, side: point.side, text: point.reason }));
@@ -1055,6 +1152,10 @@ class Review {
         } else {
             if (message.type === "reveal" && message.comparison === this.snapshot?.token) {
                 await this.reveal(message.fileId, message.side, message.start, message.end);
+            }
+            if (message.type === "deleteOpinion" && message.comparison === this.snapshot?.token) {
+                await this.deleteOpinion(message.opinionId, message.revision);
+                this.detail?.webview.postMessage({ type: "deleted", opinionId: message.opinionId });
             }
             if (message.type === "opinion") {
                 try {
@@ -1093,6 +1194,7 @@ class Review {
     }
 
     dispose() {
+        clearTimeout(this.documentTimer);
         clearInterval(this.sharedTimer);
         this.exports.dispose();
         for (const storage of this.storages.values()) storage.dispose();
@@ -1118,6 +1220,7 @@ function activate(context) {
         vscode.workspace.registerTextDocumentContentProvider(scheme, { provideTextDocumentContent: uri => review.document(uri) }),
         vscode.window.onDidChangeTextEditorSelection(event => review.selectEditor(event.textEditor, event.selections[0])),
         vscode.window.onDidChangeActiveTextEditor(editor => review.selectEditor(editor)),
+        vscode.workspace.onDidChangeTextDocument(event => review.documentChanged(event.document)),
         review.fileTree.onDidExpandElement(event => review.files.setExpanded(event.element, true)),
         review.fileTree.onDidCollapseElement(event => review.files.setExpanded(event.element, false)),
         vscode.workspace.onDidChangeWorkspaceFolders(() => review.guard(() => review.discover())),
@@ -1129,6 +1232,7 @@ function activate(context) {
         register("showAllOpinions", () => review.showAllOpinions(false)),
         register("expandAllOpinions", () => review.expandAllOpinions()),
         register("revealOpinion", (reviewKey, number, opinionId) => review.revealOpinion(reviewKey, number, opinionId)),
+        register("deleteOpinion", node => review.deleteOpinion(node.opinionId, node.revision, node.versionNumber, node.reviewKey)),
         register("refresh", () => review.refreshDiff()),
         register("openFile", fileId => review.openTreeFile(fileId)),
         register("openWorkingFile", node => review.openWorkingFile(node)),

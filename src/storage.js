@@ -7,6 +7,7 @@ const path = require("node:path");
 const { digest, git } = require("./git");
 const { mergePoints } = require("./clarifications");
 const { nextNumber } = require("./versions");
+const { pruneDeletedOpinions } = require("./comments");
 
 function canonical(value) {
     const normalized = path.resolve(value);
@@ -76,17 +77,27 @@ function mergeVersion(existing, incoming) {
 }
 
 function importLegacy(current, legacy) {
-    if (!legacy || !Object.keys(legacy).length) return current || { versions: [] };
+    if (!legacy || !Object.keys(legacy).length) return pruneDeletedOpinions(current || { versions: [] });
     const fingerprint = digest(JSON.stringify(legacy));
-    if (current?.legacyImports?.includes(fingerprint)) return current;
+    if (current?.legacyImports?.includes(fingerprint)) return pruneDeletedOpinions(current);
     const incoming = structuredClone(legacy);
+    const deleted = { ...incoming.deletedOpinions, ...current?.deletedOpinions };
+    if (Object.keys(deleted).length) {
+        incoming.deletedOpinions = deleted;
+        pruneDeletedOpinions(incoming);
+        if (current) {
+            current.deletedOpinions = deleted;
+            pruneDeletedOpinions(current);
+        }
+    }
     if (!current || (!current.versions?.length && !current.opinions?.length)) {
         return { ...incoming, legacyImports: [...new Set([...(current?.legacyImports || []), fingerprint])] };
     }
     if (!incoming.versions?.length) return current;
 
     // An IDE that has only opened a diff must not replace the other IDE's review history.
-    const takeIncoming = !current.versions?.some(hasReviewContent) && !Object.keys(current.receipts || {}).length
+    const takeIncoming = !Object.keys(current.deletedOpinions || {}).length
+        && !current.versions?.some(hasReviewContent) && !Object.keys(current.receipts || {}).length
         && (incoming.versions.some(hasAnnotations) || incoming.versions.length > current.versions.length);
     const primary = takeIncoming ? incoming : current;
     const secondary = takeIncoming ? current : incoming;

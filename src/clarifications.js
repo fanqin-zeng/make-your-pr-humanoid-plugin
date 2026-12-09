@@ -34,24 +34,49 @@ function pendingSummaries(files, summaries = {}) {
     });
 }
 
-function missingOnSide(rows, points, side) {
-    const ranges = points.filter(point => point.side === side && Number.isSafeInteger(point.start)
-        && Number.isSafeInteger(point.end) && point.start > 0 && point.end >= point.start)
+function newChangeRanges(file) {
+    const required = new Set();
+    let cursor;
+    let boundary;
+    for (const line of (file.patch || "").split("\n")) {
+        const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+        if (hunk) {
+            cursor = Number(hunk[1]);
+            const count = Number(hunk[2] ?? 1);
+            boundary = count ? cursor + count - 1 : cursor;
+        } else if (cursor !== undefined) {
+            if (line.startsWith("+")) required.add(cursor++);
+            else if (line.startsWith("-")) required.add(Math.max(0, Math.min(cursor, boundary)));
+            else if (line.startsWith(" ")) cursor++;
+        }
+    }
+    const ranges = [];
+    for (const line of [...required].sort((a, b) => a - b)) {
+        const previous = ranges.at(-1);
+        if (previous?.start > 0 && previous.end + 1 === line) previous.end = line;
+        else ranges.push({ side: "new", start: line, end: line });
+    }
+    return ranges;
+}
+
+function missingRanges(required, points) {
+    const ranges = points.filter(point => point.side === "new" && Number.isSafeInteger(point.start)
+        && Number.isSafeInteger(point.end) && point.start >= 0 && point.end >= point.start
+        && (point.start > 0 || point.end === 0))
         .sort((left, right) => left.start - right.start);
-    const marker = side === "old" ? "-" : "+";
     const missing = [];
     let next = 0;
-    let coveredThrough = 0;
-    for (const row of rows) {
-        if (!row.text.startsWith(marker)) continue;
-        const line = row[side];
-        while (next < ranges.length && ranges[next].start <= line) {
-            coveredThrough = Math.max(coveredThrough, ranges[next++].end);
+    let coveredThrough = -1;
+    for (const range of required) {
+        for (let line = range.start; line <= range.end; line++) {
+            while (next < ranges.length && ranges[next].start <= line) {
+                coveredThrough = Math.max(coveredThrough, ranges[next++].end);
+            }
+            if (line <= coveredThrough) continue;
+            const previous = missing.at(-1);
+            if (previous?.start > 0 && previous.end + 1 === line) previous.end = line;
+            else missing.push({ side: "new", start: line, end: line });
         }
-        if (line <= coveredThrough) continue;
-        const previous = missing.at(-1);
-        if (previous?.end === line - 1) previous.end = line;
-        else missing.push({ side, start: line, end: line });
     }
     return missing;
 }
@@ -62,7 +87,7 @@ function uncoveredFiles(files, annotations) {
         if (!file.rows.length || submodule.test(file.patch)) continue;
         const current = annotations[file.id];
         const points = current?.digest === file.digest ? current.points : [];
-        const ranges = [...missingOnSide(file.rows, points, "old"), ...missingOnSide(file.rows, points, "new")];
+        const ranges = missingRanges(newChangeRanges(file), points);
         if (ranges.length) {
             const { path, oldPath, status, digest } = file;
             missing.push({ path, oldPath, status, digest, ranges });
@@ -79,4 +104,4 @@ function mergePoints(previous, incoming) {
     return [...unique.values()];
 }
 
-module.exports = { uncoveredFiles, mergePoints, summaryLimit, summarySentences, pendingSummaries };
+module.exports = { newChangeRanges, uncoveredFiles, mergePoints, summaryLimit, summarySentences, pendingSummaries };

@@ -4,6 +4,8 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { git, resolve, compare, comparison, renamedPaths, digest } = require("./git");
+const { blobDiff, moveAnchor } = require("./anchors");
+const { pruneDeletedOpinions } = require("./comments");
 
 const ongoingId = "on-going";
 
@@ -87,7 +89,7 @@ function sidePath(file, side) {
     return side === "old" ? file.oldPath || file.path : file.path;
 }
 
-async function carry(repository, before, after, prior) {
+async function carry(repository, before, after, prior, { follow = false } = {}) {
     const opinions = [];
     const extraFiles = [];
     const renames = new Map();
@@ -99,8 +101,9 @@ async function carry(repository, before, after, prior) {
     }
 
     for (const opinion of prior.opinions) {
+        if (opinion.versionOnly) continue;
         const file = before.files.find(item => item.id === opinion.fileId);
-        if (!file || opinion.digest !== file.digest) continue;
+        if (!file || !opinion.anchorBlob && !opinion.invalid && opinion.digest !== file.digest) continue;
         const { side } = opinion;
         const left = side === "old" ? before.base : before.head;
         const right = side === "old" ? after.base : after.head;
@@ -108,15 +111,28 @@ async function carry(repository, before, after, prior) {
         const renamed = await once(renames, side, () => renamedPaths(repository, left, right));
         const nextPath = renamed.get(previousPath) || previousPath;
         const [oldId, newId] = await Promise.all([
-            once(blobs, left + "\0" + previousPath, () => blobId(repository, left, previousPath)),
+            opinion.anchorBlob || once(blobs, left + "\0" + previousPath, () => blobId(repository, left, previousPath)),
             once(blobs, right + "\0" + nextPath, () => blobId(repository, right, nextPath)),
         ]);
-        if (!oldId || !newId) continue;
-        let range = { start: opinion.start, end: opinion.end };
-        if (oldId !== newId) {
+        let range = { start: opinion.start, end: opinion.end, invalid: opinion.invalid || false };
+        let anchorBlob = newId || undefined;
+        if (follow && opinion.live && newId) {
+            // A dirty editor buffer remains the anchor when the disk snapshot refreshes.
+            anchorBlob = oldId;
+        } else if (follow && oldId && newId) {
+            const diff = await once(edits, oldId + "\0" + newId, () => blobDiff(repository, oldId, newId));
+            range = moveAnchor(opinion, oldId, newId, diff);
+        } else if (opinion.invalid) {
+            if (!follow) continue;
+            range = { start: 0, end: 0, invalid: true };
+        } else if (!oldId || !newId) {
+            if (!follow) continue;
+            range = { ...moveAnchor(opinion, oldId, oldId, ""), start: 0, end: 0, invalid: true };
+            anchorBlob = oldId;
+        } else if (oldId !== newId) {
             const diff = await once(edits, oldId + "\0" + newId, () =>
-                git(repository, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U0", oldId, newId, "--"]));
-            range = shiftRange(diff, opinion.start, opinion.end);
+                blobDiff(repository, oldId, newId));
+            range = diff ? shiftRange(diff, opinion.start, opinion.end) : range;
         }
         if (!range) continue;
         let current = after.files.find(item => sidePath(item, side) === nextPath);
@@ -125,7 +141,8 @@ async function carry(repository, before, after, prior) {
             addedFiles(after, [nextPath]);
             current = after.files.at(-1);
         }
-        opinions.push({ ...structuredClone(opinion), ...range, fileId: current.id, path: current.path, digest: current.digest });
+        opinions.push({ ...structuredClone(opinion), ...range, anchorBlob,
+            fileId: current.id, path: current.path, digest: current.digest });
     }
     const kept = new Map(after.files.map(file => [file.id, file.digest]));
     return {
@@ -161,12 +178,17 @@ async function copyAnnotations(repository, target, source, from, to) {
     const saved = new Map(to.opinions.map(note => [note.id, note]));
     for (const opinion of from.opinions) {
         const previous = saved.get(opinion.id);
-        const anchor = relocated.get(opinion.id) || previous || opinion;
+        if (previous?.versionOnly) continue;
+        const anchor = relocated.get(opinion.id) || previous || {
+            ...opinion, start: 0, end: 0, invalid: true, anchorBlob: undefined,
+        };
         const replies = new Map([...(previous?.replies || []), ...opinion.replies]
             .map(reply => [reply.requestId + "\0" + reply.revision, reply]));
         saved.set(opinion.id, {
             ...structuredClone(opinion), fileId: anchor.fileId, path: anchor.path, digest: anchor.digest,
             side: anchor.side, start: anchor.start, end: anchor.end, excerpt: anchor.excerpt,
+            anchorBlob: anchor.anchorBlob, invalid: anchor.invalid || false,
+            live: false,
             replies: [...replies.values()].sort((a, b) => (a.at || "").localeCompare(b.at || "")),
         });
     }
@@ -220,6 +242,16 @@ async function migrateHistory(repository, target, source, stored) {
         delete stored.opinions;
     }
 
+    for (const version of reviewVersions(stored)) {
+        for (const [id, value] of Object.entries(version.clarifications || {})) {
+            value.points = value.points.filter(point => point.side === "new");
+            if (!value.points.length) delete version.clarifications[id];
+        }
+        for (const opinion of version.opinions || []) {
+            if (opinion.mode === "memo") Object.assign(opinion, { start: 0, end: 0, invalid: true });
+            delete opinion.mode;
+        }
+    }
     const last = stored.versions.at(-1);
     if (!last) return;
     if (!stored.ongoing) stored.ongoing = { ...structuredClone(last), number: ongoingId };
@@ -254,6 +286,7 @@ async function migrateHistory(repository, target, source, stored) {
 
 async function refresh(repository, target, source, stored) {
     await migrateHistory(repository, target, source, stored);
+    pruneDeletedOpinions(stored);
     const { committedTree, ...range } = await currentRange(repository, target, source, stored);
     const previous = stored.ongoing;
     const sameCommit = previous?.range.sourceCommit === range.sourceCommit;
@@ -266,7 +299,8 @@ async function refresh(repository, target, source, stored) {
         snapshot = await load(repository, target, source, version);
     } else {
         snapshot = await comparison(repository, target, source, range);
-        const annotations = previous ? await carry(repository, await load(repository, target, source, previous), snapshot, previous)
+        const annotations = previous ? await carry(repository, await load(repository, target, source, previous), snapshot, previous,
+            { follow: sameCommit })
             : emptyAnnotations();
         if (sameCommit) {
             const carried = new Map(annotations.opinions.map(note => [note.id, note]));

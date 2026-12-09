@@ -147,7 +147,9 @@ test("shares a dynamic diff and keeps one fixed review per source commit", async
     await git(root, ["add", "train.py"]);
     const staged = await refresh(qoder);
     assert.deepEqual(staged.data.versions.map(item => item.number), ["v0001"]);
-    assert.notEqual(staged.result.version.opinions[1].digest, staged.result.snapshot.files[0].digest);
+    assert.equal(staged.result.version.opinions[1].digest, staged.result.snapshot.files[0].digest);
+    assert.equal(staged.result.version.opinions[1].start, 3);
+    assert.equal(staged.result.version.opinions[1].invalid, false);
     assert.equal(staged.result.version.opinions[1].excerpt, "reviewed line");
     const draft = await code.change(key, async data => {
         data.ongoing.opinions.push({ ...data.ongoing.opinions[0], id: "draft", start: 4, end: 4, excerpt: "local edit",
@@ -167,7 +169,7 @@ test("shares a dynamic diff and keeps one fixed review per source commit", async
     assert.equal(history[0].range.head, initial.range.head);
     assert.notEqual(history[1].range.sourceCommit, history[0].range.sourceCommit);
     assert.equal(committed.result.snapshot.working, false);
-    assert.deepEqual(history[1].opinions.map(note => note.id), ["qoder", "draft"]);
+    assert.deepEqual(history[1].opinions.map(note => note.id), ["qoder", "second", "draft"]);
     const { base, head } = history[1].range;
     for (const commit of [base, head]) {
         const pin = await git(root, ["rev-parse", "refs/workspace-pr-review/objects/" + commit]);

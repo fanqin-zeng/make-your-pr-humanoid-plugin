@@ -21,8 +21,8 @@ function documentFor(request) {
     const fence = String.fromCharCode(96).repeat(3);
     const instructions = clarificationOnly ? [
         "1. 本轮只补齐指定快照的修改澄清。使用数据中的仓库和 git diff <base> <sourceTree> 阅读变更，保持工作树、暂存区和 Git 引用原样。",
-        "2. clarificationFiles 列出还缺说明的行范围。old 表示 Git diff 的删除行，行号来自 base；new 表示新增行，行号来自 sourceTree。替换行的两侧分别覆盖。上下文行无需覆盖。",
-        "3. 对缺少澄清的行范围分点说明为什么改、改了什么。一个说明可以覆盖一段相关的连续行。每个文件每一侧的所有变更行都必须落在已有澄清与本次回传范围的并集内。已有覆盖的行可以复用。按文件和侧逐一核对缺口，完整覆盖后才填写 completed。",
+        "2. clarificationFiles 列出新版中还缺说明的行范围，行号来自 sourceTree。删除代码的说明定位到新版相邻保留行；删除整个文件或清空文件时使用 start/end 为 0 的文件级说明。",
+        "3. 对缺少澄清的范围分点说明为什么改、改了什么。一个说明可以覆盖一段相关的连续行。每个文件列出的新版范围都必须落在已有澄清与本次回传范围的并集内。完整覆盖后才填写 completed。",
         "4. replies 和 changedPaths 使用空数组，commit 使用空字符串，pushed 使用 false。遇到真实阻塞时填写 blocked，部分完成时可用 partial 回传已完成的澄清。",
     ] : [
         "1. 使用数据中的本地仓库。先检查工作树、暂存区、来源分支、来源提交以及评阅快照，确认意见定位仍成立。评阅比较使用 PR 合并基点到来源版本。来源版本可能包含未提交内容。对新提交或用户并行编辑导致的冲突保持原样，并在结果中说明。",
@@ -45,8 +45,10 @@ function documentFor(request) {
         "## 执行范围",
         "",
         ...instructions,
+        "意见的 invalid 为 true 时原位置已失效，start/end 为 0；结合保留的 excerpt 和意见正文处理并回复，不能将 0 当作代码行号。",
+        "意见的 anchorBlob 是添加评论或最近一次跟随编辑时的文件内容，可能含未保存编辑。用 git show <anchorBlob> 核对行号和摘录。sourceTree 表示导出时的磁盘快照。",
         "修改澄清涉及标记、开关或配置项时，以 resultPath 所在的 .vscode-review 或 .qoder-review 目录的父目录为评阅工作区根。自定义导出位置时，从 repository 路径向上找最近一个包含任一评阅目录的工作区根。枚举并搜索根目录下的所有 Git 仓库，包括同级或嵌套的仓库、Git worktree 和未修改的文件。Training 和 Turbo 联动时需同时搜索两个仓库。",
-        "检查同名引用、别名、配置映射和参数传递，沿调用链跨仓追到实际读取该值的代码。受评阅仓库旧侧用 base，新侧用 sourceTree；本轮修改了代码时，新侧以最终来源快照为准。关联仓库使用当前工作区中的代码，注明读取点所在的仓库。",
+        "检查同名引用、别名、配置映射和参数传递，沿调用链跨仓追到实际读取该值的代码。受评阅仓库以 sourceTree 核对新版读取点；本轮修改了代码时，以最终来源快照为准。关联仓库使用当前工作区中的代码，注明读取点所在的仓库。",
         "对每个相关读取点，在澄清正文写明所属仓库、仓库相对路径、函数或方法名和实际检查的源码行号，再说明什么条件下会读取，以及读取结果会进入、跳过或切换哪条具体代码路径。模块顶层的读取标注为模块顶层。",
         "查遍评阅工作区下的所有仓库后，确实没有找到读取方时，写「仓库内暂无调用」。",
         "按 summaryFiles 为文件撰写变更摘要，简洁说明修改目的。每条数组元素只写一句，最多 maxSentences 句。每个文件的上限是新增行数和删除行数之和除以 500 后向上取整。代码更新后，为本轮改动涉及且仍有文本 diff 的文件补充摘要。",
@@ -90,7 +92,7 @@ function documentFor(request) {
         "- sourceHead 是结束时来源分支的完整提交 ID。commit 填本轮实际生成的提交 ID，没有则填空字符串。pushed 表示已核对远端提交。",
         "- changedPaths 只列本轮实际修改的仓库相对路径，使用正斜杠。重命名填写新旧两个路径。只评阅时使用空数组。",
         "- 每条回复复制请求里的 id 和 revision。handled 表示该意见在自动修改模式下已处理完成，包含已落实、已满足或给出无需改代码的明确答复。",
-        "- clarifications 的 path 填写评阅 diff 中的文件路径。旧侧遇到重命名时，path 仍填新路径，从 base 中的旧路径读取内容和 blob。side 为 old 或 new，start/end 是该侧一基的包含端点的行号，blob 为该侧完整文件的 Git blob ID。用 git rev-parse <树或提交>:<文件> 可以得到精确的 blob ID。",
+        "- clarifications 的 path 填写评阅 diff 中的新版文件路径，side 固定为 new。start/end 是新版一基的包含端点的行号，blob 为新版完整文件的 Git blob ID。文件级说明的 start/end 为 0，文件已删除时 blob 填空字符串。用 git rev-parse <树或提交>:<文件> 取得精确的 blob ID。",
         "- fileSummaries 每个文件写一项。path 使用 diff 中的文件路径。oldBlob 来自 base，newBlob 来自最终来源快照，缺失的一侧填空字符串。未提交的工作树文件使用 git hash-object --path=<文件> <文件> 取得规范化的 blob ID。sentences 是概括修改目的的句子数组。",
         "",
         fence + "json",
@@ -151,9 +153,10 @@ function readResult(raw, request) {
     }
     if (value.status === "completed" && seen.size !== expected.size) throw new Error("回传文件缺少本轮意见的回复。");
     for (const point of value.clarifications) {
-        if (!point || !repositoryPath(point.path) || !["old", "new"].includes(point.side)
-            || typeof point.blob !== "string" || !oidPattern.test(point.blob) || !Number.isSafeInteger(point.start)
-            || !Number.isSafeInteger(point.end) || point.start < 1 || point.end < point.start
+        if (!point || !repositoryPath(point.path) || point.side !== "new"
+            || typeof point.blob !== "string" || !(oidPattern.test(point.blob) || point.blob === "" && point.start === 0)
+            || !Number.isSafeInteger(point.start) || !Number.isSafeInteger(point.end)
+            || point.start < 0 || point.end < point.start || point.start === 0 && point.end !== 0
             || typeof point.text !== "string" || !point.text.trim() || point.text.length > 16000) {
             throw new Error("回传的修改澄清缺少有效的文件、行号或 Git 对象。");
         }

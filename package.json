@@ -2,7 +2,7 @@
   "name": "workspace-pr-review",
   "displayName": "Make Your PR Humanoid",
   "description": "在 Qoder 或 VS Code 中评阅 Git 分支、记录行意见并导出评阅任务。",
-  "version": "0.7.7",
+  "version": "0.8.0",
   "publisher": "workspace-tools",
   "repository": {
     "type": "git",
@@ -87,6 +87,12 @@
         "command": "workspacePrReview.revealOpinion",
         "title": "在评阅详情查看评论",
         "category": "评阅"
+      },
+      {
+        "command": "workspacePrReview.deleteOpinion",
+        "title": "删除评阅意见",
+        "category": "评阅",
+        "icon": "$(trash)"
       },
       {
         "command": "workspacePrReview.expandAllOpinions",
@@ -211,6 +217,10 @@
       ],
       "commandPalette": [
         {
+          "command": "workspacePrReview.deleteOpinion",
+          "when": "false"
+        },
+        {
           "command": "workspacePrReview.collapseFolders",
           "when": "false"
         },
@@ -268,6 +278,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "workspacePrReview.deleteOpinion",
+          "when": "view == workspacePrReview.allOpinions && viewItem == reviewOpinionDeletable",
+          "group": "inline"
+        },
         {
           "command": "workspacePrReview.openWorkingFile",
           "when": "view == workspacePrReview.files && viewItem == reviewFile",
