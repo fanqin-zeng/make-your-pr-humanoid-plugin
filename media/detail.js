@@ -17,7 +17,7 @@ function element(tag, text, className) {
 }
 
 function lineLabel(side, start, end) {
-    return (side === "old" ? "旧版 " : "新版 ") + start + (start === end ? "" : "–" + end) + " 行";
+    return (side === "old" ? "旧版 " : state.file?.preview ? "来源 " : "新版 ") + start + (start === end ? "" : "–" + end) + " 行";
 }
 
 function rangeButton(fileId, range) {
@@ -113,13 +113,17 @@ window.addEventListener("message", event => {
         return;
     }
     if (event.data.type !== "state") return;
-    if (state.comparison && event.data.state.comparison !== state.comparison) {
+    if (state.draftKey && event.data.state.draftKey !== state.draftKey) {
         editingId = undefined;
         submitting = false;
         note.value = "";
     }
     state = event.data.state;
     get("file-name").textContent = [state.version, state.file?.path].filter(Boolean).join(" · ");
+    get("preview").hidden = !state.file?.preview;
+    get("open-source").hidden = Boolean(state.file?.sourceMissing);
+    get("preview-info").textContent = (state.file?.conflict ? "合并冲突 · " : "") +
+        (state.file?.sourceMissing ? "来源中没有此文件" : "只读合并预览 · 行号对应来源文件");
     const summary = get("change-summary");
     summary.classList.toggle("empty", !state.summary.length);
     summary.textContent = state.summary.length ? state.summary.join(" ")
@@ -148,6 +152,9 @@ get("form").addEventListener("submit", event => {
     submitting = true;
     showDraft();
     host.postMessage({ type: "opinion", comparison: state.comparison, selection: state.selection, text: note.value, editingId });
+});
+get("open-source").onclick = () => host.postMessage({
+    type: "openSource", comparison: state.comparison, fileId: state.file.id,
 });
 get("discard").onclick = () => {
     editingId = undefined;

@@ -276,5 +276,5 @@ async function blob(snapshot, file, side) {
     return git(snapshot.repository, ["show", "--no-ext-diff", "--no-textconv", commit + ":" + name]);
 }
 
-module.exports = { git, repositories, branches, updateUpstream, compare, resolve, changeStamp, comparison, renamedPaths, blob, digest,
+module.exports = { git, repositories, branches, updateUpstream, compare, resolve, changeStamp, comparison, namedChanges, renamedPaths, blob, digest,
     originTargets, upstreamTargets };

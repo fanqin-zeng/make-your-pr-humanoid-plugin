@@ -11,10 +11,16 @@
 <section class="fields" aria-label="分支比较">
   <label for="repository">Git 仓库</label>
   <select id="repository"></select>
-  <label for="target">合入分支 <small>目标</small></label>
+  <label for="target">目标分支</label>
   <select id="target"></select>
-  <label for="source">被合入分支 <small>来源</small></label>
+  <label for="source">来源分支</label>
   <select id="source"></select>
+  <label for="mode">比较模式</label>
+  <select id="mode">
+    <option value="merge">模拟合并</option>
+    <option value="direct">分支直接比较</option>
+    <option value="base">公共基点比较</option>
+  </select>
   <label for="version">评阅版本</label>
   <select id="version"></select>
   <div class="actions">
@@ -22,6 +28,7 @@
     <button id="update-upstream" class="secondary" type="button" disabled>拉取上游更新</button>
     <button id="discover" class="secondary" type="button">扫描仓库</button>
   </div>
+  <p id="conflicts" class="status" data-kind="warning" hidden></p>
   <p id="comparison" class="muted meta" hidden></p>
 </section>
 <section class="fields" aria-label="导出评阅任务">

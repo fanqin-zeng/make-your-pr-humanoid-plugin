@@ -6,6 +6,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const vscode = require("vscode");
 const git = require("./git");
+const preview = require("./preview");
 const handoff = require("./handoff");
 const changes = require("./changes");
 const versions = require("./versions");
@@ -19,6 +20,7 @@ const id = "workspacePrReview";
 const scheme = "workspace-pr-review";
 const key = id + ".comparison";
 const directoryKey = id + ".exportDirectory";
+const modeKey = id + ".mode";
 const layoutKey = id + ".fileLayout";
 const flatContext = id + ".flatFiles";
 const opinionsViewId = id + ".allOpinions";
@@ -119,10 +121,10 @@ class Files {
         } else {
             const { file } = node;
             const record = this.review.record?.read[file.id];
-            const read = record === file.digest ? "已读" : record ? "待复看" : "未读";
+            const read = record === (file.viewDigest || file.digest) ? "已读" : record ? "待复看" : "未读";
             const count = this.review.opinions(file).length;
             const folder = this.flat && file.path.includes("/") ? path.posix.dirname(file.path) + " · " : "";
-            item.description = folder + statusLabels[file.status[0]] + " · " + read + (count ? " · " + count + " 条意见" : "");
+            item.description = folder + (file.conflict ? "⚠ 冲突" : statusLabels[file.status[0]]) + " · " + read + (count ? " · " + count + " 条意见" : "");
             item.tooltip = file.oldPath ? file.oldPath + " → " + file.path : file.path;
             item.resourceUri = this.review.uri(file, file.status[0] === "D" ? "old" : "new");
             item.command = { command: id + ".openFile", title: "打开 Diff", arguments: [file.id] };
@@ -136,6 +138,7 @@ class Files {
 class Review {
     constructor(context) {
         this.context = context;
+        this.mode = context.workspaceState.get(modeKey, "merge");
         this.files = new Files(this);
         this.allOpinions = new AllOpinions(this);
         this.scanning = [];
@@ -177,19 +180,19 @@ class Review {
         const history = versions.reviewVersions(this.data);
         this.controls?.webview.postMessage({ type: "state", state: {
             repositories: this.scanning.map(item => ({ id: item, label: this.repositoryLabel(item) })),
-            refs: this.refs, repository: this.repository, target: this.target, source: this.source,
+            mode: this.mode, refs: this.refs, repository: this.repository, target: this.target, source: this.source,
             versions: history.map(item => ({ id: item.number, label: item.number === versions.ongoingId
                 ? item.number : item.number + " · " + item.range.sourceCommit.slice(0, 7) })),
             version: this.record?.number, historical: Boolean(this.record && !this.isOngoing),
             status: this.status, ready: this.isOngoing && Boolean(this.snapshot?.files.length || this.record?.opinions.length),
-            clarificationReady: this.isOngoing && this.snapshot.files.some(file => file.rows.length),
+            clarificationReady: this.isOngoing && this.snapshot.original.files.some(file => file.rows.length),
             directory: this.snapshot ? this.exportDirectory : "",
             waiting: Object.values(this.exports.pending).filter(job => job.storeKey === this.storeKey).length,
             automation: changes.automation(this.data?.automation),
             busy: this.busy,
             canUpdateUpstream: Boolean(this.hasUpstream && this.source),
             comparison: this.snapshot && {
-                target: this.snapshot.targetCommit.slice(0, 7), base: this.snapshot.base.slice(0, 7),
+                conflicts: [...this.snapshot.conflicts], target: this.snapshot.targetCommit.slice(0, 7), base: this.snapshot.base.slice(0, 7),
                 head: this.snapshot.sourceCommit.slice(0, 7), working: this.snapshot.working, count: this.snapshot.files.length,
             },
         } });
@@ -198,13 +201,16 @@ class Review {
         const clarification = file && this.record?.clarifications[file.id];
         const points = clarification?.digest === file?.digest ? (clarification?.points || []).filter(point => point.side === "new") : [];
         const storedSummary = file && this.record?.summaries?.[file.id];
-        const maxSentences = file ? summaryLimit(file) : 0;
+        const sourceFile = file && this.snapshot.original.files.find(item => item.id === file.id);
+        const maxSentences = sourceFile ? summaryLimit(sourceFile) : 0;
         const summary = storedSummary && storedSummary.digest === file.digest
             ? storedSummary.sentences : summarySentences(points.map(point => point.text), maxSentences);
         this.detail.webview.postMessage({ type: "state", state: {
             comparison: this.snapshot?.token || null,
+            draftKey: this.snapshot && [this.reviewKey, this.record.number, this.snapshot.head].join("/"),
             version: this.record?.number, historical: Boolean(this.record && !this.isOngoing),
-            file: file && { id: file.id, path: file.path, oldPath: file.oldPath },
+            file: file && { id: file.id, path: file.path, oldPath: file.oldPath,
+                conflict: file.conflict, preview: file.preview, sourceMissing: file.sourceMissing },
             selection: this.selection,
             points, summary, maxSentences,
             opinions: file ? this.opinions(file).map(opinion => ({
@@ -313,6 +319,8 @@ class Review {
             const directory = await this.requestDirectory();
             if (request !== this.pending) return;
             const { version, snapshot, stamp } = state.result;
+            const view = await preview.project(snapshot, this.mode);
+            if (request !== this.pending) return;
             this.changeStamp = { reviewKey, ...stamp };
             this.storeKey = storeKey;
             this.reviewKey = reviewKey;
@@ -320,10 +328,10 @@ class Review {
             this.sharedRevision = state.revision;
             this.data = state.data;
             this.exportDirectory = directory;
-            this.show(snapshot, version, previousFile);
+            this.show(view, version, previousFile);
             await this.context.workspaceState.update(key, { ...selected, targetExplicit: explicit && selected.target === target });
             this.status = { kind: "idle", text: version.number + (snapshot.working ? " · 含未提交修改" : " · 分支快照") };
-            if (reopenDiff && previousToken && previousToken !== snapshot.token) await this.reopen(previousToken, preserveFocus);
+            if (reopenDiff && previousToken && previousToken !== view.token) await this.reopen(previousToken, preserveFocus);
         } catch (error) {
             if (request === this.pending) this.status = { kind: "error", text: "生成比较失败。 " + error.message.slice(0, 350) };
         } finally {
@@ -374,9 +382,32 @@ class Review {
         this.notify();
     }
 
+    async setMode(mode) {
+        if (this.busy || !Object.hasOwn(preview.modes, mode) || mode === this.mode) return;
+        await this.flushDocumentEdits();
+        const previous = this.snapshot;
+        this.loading = true;
+        this.notify();
+        try {
+            const view = previous && await preview.project(previous.original, mode);
+            if (this.snapshot !== previous) return;
+            this.mode = mode;
+            await this.context.workspaceState.update(modeKey, mode);
+            if (view) {
+                const file = view.files.find(item => item.id === this.currentFile?.id);
+                this.show(view, this.record, file?.path);
+                await this.reopen(previous.token, true);
+            }
+        } finally {
+            this.loading = false;
+            this.files.reset();
+            this.notify();
+        }
+    }
+
     show(snapshot, version, filePath) {
         snapshot.token = git.digest([snapshot.repository, snapshot.target, snapshot.source, version.number,
-            snapshot.base, snapshot.head].join("\0")).slice(0, 24);
+            snapshot.mode, snapshot.left, snapshot.right, snapshot.head].join("\0")).slice(0, 24);
         snapshot.number = version.number;
         snapshot.fileMap = new Map(snapshot.files.map(file => [file.id, file]));
         this.snapshots.set(snapshot.token, snapshot);
@@ -393,6 +424,7 @@ class Review {
             && active.input.original.authority === previousToken;
         if (preserveFocus && !wasReviewDiff) return;
         if (this.currentFile) await this.openFile(this.currentFile.id, preserveFocus);
+        else if (wasReviewDiff && !active.isDirty && active.isPreview) await vscode.window.tabGroups.close(active, true);
     }
 
     async selectVersion(number, { refreshOngoing = true } = {}) {
@@ -412,7 +444,7 @@ class Review {
         try {
             const previousToken = this.snapshot.token;
             const snapshot = await versions.load(this.repository, this.target, this.source, version);
-            this.show(snapshot, version, this.currentFile?.path);
+            this.show(await preview.project(snapshot, this.mode), version, this.currentFile?.path);
             this.status = { kind: "idle", text: this.isOngoing ? version.number + " · 当前快照" : "固定版本 " + version.number };
             await this.reopen(previousToken);
         } finally {
@@ -461,6 +493,8 @@ class Review {
         if (this.busy || reviewKey !== this.reviewKey || this.record?.number !== number) return;
         const opinion = this.record.opinions.find(item => item.id === opinionId);
         if (!opinion) return;
+        if (!this.fileFor(opinion) && this.mode !== "base"
+            && this.snapshot.original.files.some(file => file.id === opinion.fileId)) await this.setMode("base");
         const file = this.fileFor(opinion);
         if (file && opinion.invalid) {
             await this.openFile(file.id, true);
@@ -505,24 +539,68 @@ class Review {
     }
 
     uri(file, side, snapshot = this.snapshot) {
-        const name = side === "old" ? file.oldPath || file.path : file.path;
+        const name = side === "old" ? file.oldPath || file.path : side === "source" ? file.sourcePath : file.path;
         return vscode.Uri.from({ scheme, authority: snapshot.token, path: "/" + name, query: side + "/" + file.id });
     }
 
     diffUri(file, side, snapshot = this.snapshot) {
-        const working = side === "new" && snapshot.workingFiles?.get(file.id);
+        const working = side === "new" && !file.preview && snapshot.workingFiles?.get(file.id);
         return working || this.uri(file, side, snapshot);
+    }
+
+    sourceUri(file) {
+        return this.snapshot.workingFiles?.get(file.id) || this.uri(file, file.preview ? "source" : "new");
+    }
+
+    sourceDirty(file) {
+        const uri = this.snapshot.workingFiles?.get(file.id);
+        return uri && vscode.workspace.textDocuments.some(doc => doc.isDirty && doc.uri.toString() === uri.toString());
+    }
+
+    async openSource(fileId, lines) {
+        const snapshot = this.snapshot;
+        const file = snapshot?.fileMap.get(fileId);
+        if (!file?.preview || file.sourceMissing) return;
+        await this.prepareWorkingFile(file, snapshot);
+        if (this.snapshot !== snapshot) return;
+        const uri = this.sourceUri(file);
+        const document = await vscode.workspace.openTextDocument(uri);
+        if (this.snapshot !== snapshot) return;
+        if (uri.scheme === "file") {
+            this.previewEditor = { uri: uri.toString(), snapshot, fileId };
+            await this.syncDocument(document, snapshot, file);
+        } else if (this.isOngoing) {
+            void vscode.window.showInformationMessage("未检出当前来源版本，已打开只读来源快照。");
+        }
+        const editor = await vscode.window.showTextDocument(document, {
+            viewColumn: vscode.ViewColumn.One, preview: false,
+            selection: lines && document.validateRange(editorRange(lines.start, lines.end)),
+        });
+        this.selectEditor(editor);
+    }
+
+    async sourceSaved(document) {
+        const edited = this.previewEditor;
+        if (!edited || edited.uri !== document.uri.toString() || edited.snapshot !== this.snapshot || this.busy) return;
+        await this.refreshDiff({ reopenDiff: false });
+        if (this.previewEditor !== edited || this.mode !== "merge" || !this.isOngoing) return;
+        const file = this.snapshot.fileMap.get(edited.fileId);
+        if (file) {
+            await this.prepareWorkingFile(file, this.snapshot);
+            if (vscode.window.activeTextEditor?.document === document) this.selectEditor(vscode.window.activeTextEditor);
+        }
+        this.previewEditor = { ...edited, snapshot: this.snapshot };
     }
 
     async prepareWorkingFile(file, snapshot, checkedOut) {
         snapshot.workingFiles?.delete(file.id);
-        if (snapshot.number !== versions.ongoingId || file.status[0] === "D") return;
+        if (snapshot.number !== versions.ongoingId || file.sourceMissing || file.status[0] === "D") return;
         if (checkedOut === undefined) {
             const active = (await git.git(snapshot.repository, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "")).trim();
             checkedOut = active === snapshot.source && await git.resolve(snapshot.repository, active) === snapshot.sourceCommit;
         }
         if (!checkedOut) return;
-        const filename = path.join(snapshot.repository, file.path);
+        const filename = path.join(snapshot.repository, file.sourcePath || file.path);
         const stat = await fs.lstat(filename).catch(error => {
             if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
             throw error;
@@ -541,6 +619,7 @@ class Review {
         const snapshot = this.snapshots.get(uri.authority);
         const [side, fileId] = uri.query.split("/");
         const file = snapshot?.fileMap.get(fileId);
+        if (side === "source" && file?.preview) return { snapshot, side: "new", file, present: !file.sourceMissing };
         if (!file || !["old", "new"].includes(side)) return null;
         return { snapshot, side, file, present: !(side === "old" && file.status[0] === "A" || side === "new" && file.status[0] === "D") };
     }
@@ -548,8 +627,17 @@ class Review {
     async document(uri) {
         const location = this.locate(uri);
         if (!location?.present) return "";
-        const text = await git.blob(location.snapshot, location.file, location.side).catch(() => location.file.patch);
-        return text.includes("\0") ? "二进制文件\n\n" + location.file.patch : text;
+        const { snapshot, file, side } = location;
+        const source = uri.query.startsWith("source/");
+        const trees = { repository: snapshot.repository, base: snapshot.left, head: source ? snapshot.head : snapshot.right };
+        const entry = source ? { path: file.sourcePath, status: "M" } : file;
+        let text = await git.blob(trees, entry, side).catch(() => file.patch);
+        if (!source && file.conflict && side === "new") {
+            const label = ref => ref.replace(/^refs\/(heads|remotes)\//, "");
+            text = text.replaceAll("<<<<<<< " + snapshot.targetCommit, "<<<<<<< " + label(snapshot.target))
+                .replaceAll(">>>>>>> " + snapshot.mergeSource, ">>>>>>> " + label(snapshot.source));
+        }
+        return text.includes("\0") ? "二进制文件\n\n" + file.patch : text;
     }
 
     selectEditor(editor, range = editor?.selection) {
@@ -557,7 +645,10 @@ class Review {
         const location = this.locate(editor.document.uri);
         if (!location || location.snapshot !== this.snapshot || !location.present) return;
         this.currentFile = location.file;
-        this.selection = location.side === "new" ? { fileId: location.file.id, side: "new", ...selectedLines(range) } : null;
+        const merged = editor.document.uri.scheme === scheme && editor.document.uri.query.startsWith("new/");
+        const lines = merged ? preview.mapRange(location.file, selectedLines(range), "backward") : selectedLines(range);
+        this.selection = location.side === "new" && lines
+            ? { fileId: location.file.id, side: "new", ...lines, merged: merged && Boolean(location.file.preview) } : null;
         this.notify();
     }
 
@@ -598,7 +689,7 @@ class Review {
         const file = this.snapshot?.fileMap.get(fileId);
         if (!file) return;
         const snapshot = this.snapshot;
-        await this.prepareWorkingFile(file, snapshot, checkedOut);
+        await Promise.all([this.prepareWorkingFile(file, snapshot, checkedOut), preview.prepareMapping(snapshot, file)]);
         if (this.snapshot !== snapshot) return;
         const working = snapshot.workingFiles?.get(file.id);
         const document = working && await vscode.workspace.openTextDocument(working);
@@ -607,12 +698,14 @@ class Review {
         const side = file.status[0] === "D" ? "old" : "new";
         const first = file.rows.find(row => side === "new" ? row.new && row.text.startsWith("+") : row.old && row.text.startsWith("-"));
         const line = first?.[side] || file.rows.find(row => row[side])?.[side] || 1;
-        this.selection = side === "new" ? { fileId: file.id, side, start: line, end: line } : null;
-        if (this.record.read[file.id] !== file.digest) await this.updateRecord(record => { record.read[file.id] = file.digest; });
+        const lines = preview.mapRange(file, { start: line, end: line }, "backward");
+        this.selection = side === "new" && lines ? { fileId: file.id, side, ...lines, merged: Boolean(file.preview) } : null;
+        const readDigest = file.viewDigest || file.digest;
+        if (this.record.read[file.id] !== readDigest) await this.updateRecord(record => { record.read[file.id] = readDigest; });
         if (this.snapshot?.fileMap.get(fileId) !== file) return;
         this.notify();
         await vscode.commands.executeCommand("vscode.diff", this.uri(file, "old"), this.diffUri(file, "new"),
-            file.path + " · " + this.record.number + " / PR 基点",
+            file.path + " · " + this.record.number + " / " + preview.modes[snapshot.mode] + (file.conflict ? " · 冲突" : ""),
             { viewColumn: vscode.ViewColumn.One, preview: !document?.isDirty, preserveFocus });
         if (!preserveFocus && !this.detail?.visible) await this.focusDetail();
     }
@@ -626,6 +719,11 @@ class Review {
         const input = first?.activeTab?.input;
         if (!(input instanceof vscode.TabInputTextDiff) || input.original.toString() !== this.uri(file, "old", snapshot).toString()) {
             await this.openFile(fileId, true);
+        }
+        if (side === "new" && file.preview) {
+            const mapped = preview.mapRange(file, { start, end }, "forward");
+            if (!mapped || this.sourceDirty(file)) return this.openSource(file.id, { start, end });
+            ({ start, end } = mapped);
         }
         const uri = this.diffUri(file, side, snapshot);
         await vscode.commands.executeCommand("workbench.action.focusFirstEditorGroup");
@@ -690,25 +788,37 @@ class Review {
             });
         } else {
             if (!file || selection?.side !== "new") throw new Error("请在新版中选择行范围后添加意见。");
-            const { side, start, end } = selection;
+            const { side } = selection;
+            let { start, end } = selection;
             const location = this.locate(this.uri(file, side));
             if (!location?.present) throw new Error("此侧没有文件内容。");
-            const document = await vscode.workspace.openTextDocument(this.diffUri(file, side));
+            if (file.sourceMissing) throw new Error("来源分支中没有此文件。");
+            const document = await vscode.workspace.openTextDocument(this.sourceUri(file));
+            const anchorBlob = await this.documentBlob(document);
+            if (selection.merged && file.preview && file.mapping?.source !== anchorBlob) {
+                const diff = await anchors.blobDiff(location.snapshot.repository, file.mapping.source, anchorBlob);
+                const mapped = diff ? versions.shiftRange(diff, start, end) : { start, end };
+                if (!mapped) throw new Error("来源文件中这几行已改变，请在来源文件中重新选择行范围。");
+                ({ start, end } = mapped);
+            }
             if (this.busy || this.snapshot !== location.snapshot) throw new Error("比较已切换，请重新选择行范围。");
             if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 1 || end < start || end > document.lineCount) {
                 throw new Error("意见行范围不在文件内。");
             }
             const last = Math.min(end, start + 24) - 1;
             const excerpt = document.getText(new vscode.Range(start - 1, 0, last, document.lineAt(last).text.length)).slice(0, 3500);
-            const anchorBlob = await this.documentBlob(document);
-            if (this.snapshot !== location.snapshot) throw new Error("评阅版本已切换，请重新选择行范围。");
             const note = {
-                id: randomUUID(), revision: randomUUID(), path: file.path, fileId: file.id, side, start, end,
+                id: randomUUID(), revision: randomUUID(), path: file.sourcePath || file.path, fileId: file.id, side, start, end,
                 anchorBlob, versionOnly: !this.isOngoing, digest: file.digest, excerpt,
                 live: side === "new" && document.uri.scheme === "file" && document.isDirty,
                 text: text.trim(), createdAt: new Date().toISOString(), replies: [],
             };
-            await this.updateRecord(record => { record.opinions.push(note); });
+            await this.updateRecord(record => {
+                if (!location.snapshot.original.files.some(item => item.id === file.id)) {
+                    record.extraFiles = [...new Set([...(record.extraFiles || []), note.path])];
+                }
+                record.opinions.push(note);
+            });
             if (document.uri.scheme === "file") this.documentChanged(document);
         }
     }
@@ -759,7 +869,7 @@ class Review {
             for (const note of record.opinions) {
                 if (note.fileId !== file.id || note.side !== "new") continue;
                 if (!note.anchorBlob && note.digest !== file.digest) continue;
-                const previous = note.anchorBlob || await versions.blobId(snapshot.repository, snapshot.head, file.path);
+                const previous = note.anchorBlob || await versions.blobId(snapshot.repository, snapshot.head, file.sourcePath || file.path);
                 if (previous && previous !== blob) {
                     if (!diffs.has(previous)) diffs.set(previous, await anchors.blobDiff(snapshot.repository, previous, blob));
                     Object.assign(note, anchors.moveAnchor(note, previous, blob, diffs.get(previous)));
@@ -810,7 +920,8 @@ class Review {
             || history[0];
         const changed = version.number !== record.number || !isDeepStrictEqual(version.range, record.range)
             || !isDeepStrictEqual(version.extraFiles, record.extraFiles);
-        const snapshot = changed && await versions.load(previous.repository, previous.target, previous.source, version);
+        const snapshot = changed && await preview.project(
+            await versions.load(previous.repository, previous.target, previous.source, version), this.mode);
         if (this.activeStorage !== storage || this.reviewKey !== reviewKey || this.snapshot !== previous
             || state.revision <= this.sharedRevision) return;
         this.data = state.data;
@@ -900,20 +1011,21 @@ class Review {
             if (actions.edit) await changes.assertHead(repository, source, sourceCommit);
             const pushDestination = actions.push ? await changes.pushDestination(repository, source) : null;
             const pendingOpinions = clarificationOnly ? [] : this.record.opinions.filter(note =>
-                (this.fileFor(note)?.digest === note.digest || note.invalid)
+                (this.snapshot.original.files.some(file => file.id === note.fileId && file.digest === note.digest) || note.invalid)
                 && this.needsReply(note, actions.edit));
             const opinions = pendingOpinions.map(note => {
                 const { id, revision, path, side, start, end, text, excerpt, invalid, anchorBlob } = note;
-                const file = this.fileFor(note);
+                const file = this.snapshot.original.files.find(item => item.id === note.fileId);
                 return { id, revision, path, sidePath: side === "old" ? file?.oldPath || path : path,
                     side, start, end, text, excerpt, invalid, anchorBlob, previousReply: comments.lastAgentReply(note)?.text };
             });
+            const sourceFiles = this.snapshot.original.files;
             const clarificationFiles = clarificationOnly
-                ? uncoveredFiles(this.snapshot.files, this.record.clarifications)
-                : this.snapshot.files
+                ? uncoveredFiles(sourceFiles, this.record.clarifications)
+                : sourceFiles
                     .filter(file => file.status !== "U" && this.record.clarifications[file.id]?.digest !== file.digest)
                     .map(({ path, oldPath, status, digest }) => ({ path, oldPath, status, digest }));
-            const summaryFiles = pendingSummaries(this.snapshot.files, this.record.summaries);
+            const summaryFiles = pendingSummaries(sourceFiles, this.record.summaries);
             if (clarificationOnly && !clarificationFiles.length && !summaryFiles.length) {
                 void vscode.window.showInformationMessage("当前版本的变更摘要和行澄清已齐全。");
                 return;
@@ -1114,7 +1226,7 @@ class Review {
             throw new Error("澄清文件的合并基点和源提交必须与当前比较一致。");
         }
         await this.updateRecord(record => {
-            for (const file of snapshot.files) {
+            for (const file of snapshot.original.files) {
                 const points = data.files?.[file.path];
                 if (!Array.isArray(points)) continue;
                 record.clarifications[file.id] = {
@@ -1140,6 +1252,7 @@ class Review {
             if (message.type === "discover") await this.discover();
             if (message.type === "select") await this.select(message.repository, message.target, message.source,
                 { targetExplicit: message.targetExplicit === true ? true : undefined });
+            if (message.type === "mode") await this.setMode(message.mode);
             if (message.type === "version") await this.selectVersion(message.version);
             if (message.type === "refresh") await this.refreshDiff();
             if (message.type === "updateUpstream") await this.updateUpstream();
@@ -1150,6 +1263,9 @@ class Review {
             if (message.type === "export") await this.exportRequest(message.directory, message.automation);
             if (message.type === "exportClarifications") await this.exportRequest(message.directory, undefined, "clarifications");
         } else {
+            if (message.type === "openSource" && message.comparison === this.snapshot?.token) {
+                await this.openSource(message.fileId);
+            }
             if (message.type === "reveal" && message.comparison === this.snapshot?.token) {
                 await this.reveal(message.fileId, message.side, message.start, message.end);
             }
@@ -1221,6 +1337,7 @@ function activate(context) {
         vscode.window.onDidChangeTextEditorSelection(event => review.selectEditor(event.textEditor, event.selections[0])),
         vscode.window.onDidChangeActiveTextEditor(editor => review.selectEditor(editor)),
         vscode.workspace.onDidChangeTextDocument(event => review.documentChanged(event.document)),
+        vscode.workspace.onDidSaveTextDocument(document => { void review.guard(() => review.sourceSaved(document)); }),
         review.fileTree.onDidExpandElement(event => review.files.setExpanded(event.element, true)),
         review.fileTree.onDidCollapseElement(event => review.files.setExpanded(event.element, false)),
         vscode.workspace.onDidChangeWorkspaceFolders(() => review.guard(() => review.discover())),

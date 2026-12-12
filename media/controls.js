@@ -28,8 +28,9 @@ window.addEventListener("message", event => {
     fill(get("repository"), state.repositories, state.repository, "没有 Git 仓库");
     fill(get("target"), state.refs, state.target, "选择目标分支");
     fill(get("source"), state.refs, state.source, "选择来源分支");
+    get("mode").value = state.mode;
     fill(get("version"), state.versions, state.version, "暂无版本");
-    for (const id of ["repository", "target", "source", "version", "discover", "refresh"]) get(id).disabled = state.busy;
+    for (const id of ["repository", "target", "source", "mode", "version", "discover", "refresh"]) get(id).disabled = state.busy;
     get("update-upstream").disabled = state.busy || !state.canUpdateUpstream;
     const directory = get("directory");
     if (document.activeElement !== directory && directory.dataset.saved !== state.directory) {
@@ -50,10 +51,14 @@ window.addEventListener("message", event => {
     get("status").dataset.kind = state.status.kind;
     get("status").textContent = state.status.text;
     get("comparison").hidden = !state.comparison;
+    const conflicts = state.comparison?.conflicts || [];
+    get("conflicts").hidden = !conflicts.length;
+    get("conflicts").textContent = conflicts.length + " 个冲突文件 · " + conflicts.join("、");
     if (state.comparison) {
-        const { base, head, working } = state.comparison;
-        get("comparison").textContent = "PR 基点 " + base + " → " + state.version
-            + (working ? " · 工作树" : " · " + head);
+        const { target, base, head, working, count } = state.comparison;
+        const left = state.mode === "base" ? "公共基点 " + base : "目标 " + target;
+        get("comparison").textContent = left + " → " + (state.mode === "merge" ? "合并预览" : "来源")
+            + " " + head + (working ? " · 工作树" : "") + " · " + count + " 个文件";
     }
 });
 
@@ -64,6 +69,7 @@ function select(repository, target, source, targetExplicit) {
 get("repository").addEventListener("change", event => select(event.target.value));
 get("target").addEventListener("change", event => select(state.repository, event.target.value, state.source, true));
 get("source").addEventListener("change", event => select(state.repository, state.target, event.target.value));
+get("mode").onchange = event => host.postMessage({ type: "mode", mode: event.target.value });
 get("version").addEventListener("change", event => host.postMessage({ type: "version", version: event.target.value }));
 get("discover").onclick = () => host.postMessage({ type: "discover" });
 get("refresh").onclick = () => host.postMessage({ type: "refresh" });
